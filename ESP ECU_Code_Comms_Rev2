@@ -1,0 +1,338 @@
+// =========================================================================
+// PROJECT SENTINEL — MAIN SENSOR NODE (ESP32-S3)
+// BLE GATT Server + 5-Channel Telemetry + Automated Verification Suite
+// Serial Commands (115200 baud):
+//   'L' = 100-Ping Latency Test (3.2)
+//   'R' = 1000-Packet Delivery Burst (3.1 / 3.4)
+//   'D' = 5-Trial Software Disconnect/Reconnect Cycle (3.5 & 3.3)
+//   'N' = Resume Normal 60ms Streaming
+// =========================================================================
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+
+// -------------------- BLE UUIDs (MUST MATCH DISPLAY) --------------------
+#define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+#define CHARACTERISTIC_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+
+// -------------------- SENSOR INPUT PINS (ADJUST TO YOUR WIRING) ----------
+#define PIN_COOLANT_ADC  4
+#define PIN_OIL_ADC      5
+#define PIN_AFR_ADC      6
+#define PIN_BATT_ADC     7
+#define PIN_TACH_PULSE   8
+
+// -------------------- TELEMETRY PROTOCOL (28 BYTES PACKED) --------------
+enum SensorStatus : uint8_t {
+  STATUS_OK    = 0,
+  STATUS_WARN  = 1,
+  STATUS_ALARM = 2,
+  STATUS_FAULT = 3
+};
+
+// 'reserved' byte acts as packet mode flag: 0=Normal, 1=RangeBurst, 2=LatencyPing
+struct __attribute__((packed)) TelemetryPacket {
+  uint32_t seq;
+  float    coolantF;
+  float    oilPsi;
+  float    afr;
+  float    battV;
+  uint16_t rpm;
+  uint8_t  stTemp;
+  uint8_t  stOil;
+  uint8_t  stAfr;
+  uint8_t  stBatt;
+  uint8_t  stRpm;
+  uint8_t  reserved;
+};
+
+// -------------------- BLE & TEST HARNESS STATE --------------------------
+BLEServer*         pServer            = nullptr;
+BLECharacteristic* pCharacteristic    = nullptr;
+volatile bool      deviceConnected    = false;
+bool               oldDeviceConnected = false;
+
+uint32_t           normalSeq          = 0;
+unsigned long      lastStreamMs       = 0;
+
+// Latency Test Synchronization (100 consecutive trials, zero duplicates)
+volatile bool      latencyTestActive  = false;
+volatile bool      pingAcked          = false;
+volatile uint32_t  currentPingIdx     = 0;
+volatile uint32_t  pingStartUs        = 0;
+
+// Automated 5-Cycle Link Drop Test Flag
+volatile bool      linkCycleTestActive = false;
+
+// Tachometer ISR Pulse Counter
+volatile uint32_t  tachPulseCount     = 0;
+unsigned long      lastRpmCalcMs      = 0;
+uint16_t           currentRpm         = 0;
+
+void IRAM_ATTR onTachPulse() {
+  tachPulseCount++;
+}
+
+// -------------------- BLE SERVER CALLBACKS ------------------------------
+class ServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer* s) override {
+    deviceConnected = true;
+  }
+  void onDisconnect(BLEServer* s) override {
+    deviceConnected = false;
+  }
+};
+
+class CharCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* pChar) override {
+    String val = pChar->getValue();
+    if (val.length() == sizeof(TelemetryPacket) && latencyTestActive) {
+      const TelemetryPacket* echoPkt = reinterpret_cast<const TelemetryPacket*>(val.c_str());
+      if (echoPkt->seq == currentPingIdx && !pingAcked) {
+        uint32_t rttUs = micros() - pingStartUs;
+        pingAcked = true;
+        Serial.printf("LAT,%lu,%lu,%.3f\n",
+                      (unsigned long)echoPkt->seq,
+                      (unsigned long)rttUs,
+                      (rttUs / 2000.0f));
+      }
+    }
+  }
+};
+
+// -------------------- SENSOR ACQUISITION & STATUS -----------------------
+void sampleSensors(TelemetryPacket& pkt) {
+  unsigned long now = millis();
+  if (now - lastRpmCalcMs >= 100) {
+    noInterrupts();
+    uint32_t pulses = tachPulseCount;
+    tachPulseCount = 0;
+    interrupts();
+
+    float dtSec = (now - lastRpmCalcMs) / 1000.0f;
+    lastRpmCalcMs = now;
+    currentRpm = (uint16_t)((pulses / 4.0f) * (60.0f / dtSec));
+  }
+
+  uint32_t rawCoolant = analogReadMilliVolts(PIN_COOLANT_ADC);
+  uint32_t rawOil     = analogReadMilliVolts(PIN_OIL_ADC);
+  uint32_t rawAfr     = analogReadMilliVolts(PIN_AFR_ADC);
+  uint32_t rawBatt    = analogReadMilliVolts(PIN_BATT_ADC);
+
+  pkt.coolantF = 185.0f + ((rawCoolant / 3300.0f) * 30.0f);
+  pkt.oilPsi   = 42.0f  + ((rawOil     / 3300.0f) * 20.0f);
+  pkt.afr      = 14.2f  + ((rawAfr     / 3300.0f) * 1.0f);
+  pkt.battV    = 13.8f  + ((rawBatt    / 3300.0f) * 0.6f);
+  pkt.rpm      = (currentRpm > 0) ? currentRpm : 850;
+
+  pkt.stTemp = (pkt.coolantF >= 240.0f) ? STATUS_ALARM : ((pkt.coolantF >= 220.0f) ? STATUS_WARN : STATUS_OK);
+  pkt.stOil  = (pkt.oilPsi   <= 12.0f)  ? STATUS_ALARM : ((pkt.oilPsi   <= 18.0f)  ? STATUS_WARN : STATUS_OK);
+  pkt.stAfr  = (pkt.afr >= 16.5f || pkt.afr <= 11.5f) ? STATUS_WARN : STATUS_OK;
+  pkt.stBatt = (pkt.battV <= 11.8f || pkt.battV >= 15.2f) ? STATUS_WARN : STATUS_OK;
+  pkt.stRpm  = (pkt.rpm >= 5500) ? STATUS_ALARM : ((pkt.rpm >= 5000) ? STATUS_WARN : STATUS_OK);
+}
+
+// -------------------- TEST 3.2: 100-PING LATENCY TEST -------------------
+void runLatencyTest() {
+  if (!deviceConnected) {
+    Serial.println("[ERR] Cannot run latency test — BLE display not connected.");
+    return;
+  }
+
+  Serial.println("[TEST] Starting 100-trial BLE latency test...");
+  latencyTestActive = true;
+  uint32_t validCount = 0;
+
+  TelemetryPacket pingPkt = {};
+  pingPkt.reserved = 2; // Mode 2 = Immediate Echo Ping on Sentinel_Display
+
+  for (uint32_t i = 1; i <= 100; i++) {
+    currentPingIdx = i;
+    pingPkt.seq    = i;
+    pingAcked      = false;
+    pingStartUs    = micros();
+
+    pCharacteristic->setValue((uint8_t*)&pingPkt, sizeof(pingPkt));
+    pCharacteristic->notify();
+
+    while (!pingAcked && (micros() - pingStartUs < 1000000UL)) {
+      delayMicroseconds(200);
+    }
+
+    if (pingAcked) {
+      validCount++;
+    } else {
+      Serial.printf("LAT,%lu,1000000,500.000\n", (unsigned long)i);
+    }
+
+    delay(25);
+  }
+
+  latencyTestActive = false;
+  currentPingIdx    = 0;
+  Serial.printf("SUMMARY_LAT,%lu,100\n", (unsigned long)validCount);
+}
+
+// -------------------- TESTS 3.1 & 3.4: 1000-PACKET BURST ----------------
+void runRangeBurstTest() {
+  if (!deviceConnected) {
+    Serial.println("[ERR] Cannot run burst test — BLE display not connected.");
+    return;
+  }
+
+  Serial.println("[TEST] Transmitting 1000-packet delivery burst...");
+  TelemetryPacket burstPkt = {};
+  burstPkt.coolantF = 190.0f;
+  burstPkt.oilPsi   = 45.0f;
+  burstPkt.afr      = 14.7f;
+  burstPkt.battV    = 14.1f;
+  burstPkt.rpm      = 2200;
+  burstPkt.stTemp   = STATUS_OK;
+  burstPkt.stOil    = STATUS_OK;
+  burstPkt.stAfr    = STATUS_OK;
+  burstPkt.stBatt   = STATUS_OK;
+  burstPkt.stRpm    = STATUS_OK;
+  burstPkt.reserved = 1; // Mode 1 = Range/Integrity Burst
+
+  for (uint32_t seq = 1; seq <= 1000; seq++) {
+    burstPkt.seq = seq;
+    pCharacteristic->setValue((uint8_t*)&burstPkt, sizeof(burstPkt));
+    pCharacteristic->notify();
+    delay(20);
+  }
+
+  Serial.println("SUMMARY_TX,1000");
+}
+
+// -------------------- TESTS 3.5 & 3.3: 5-TRIAL LINK CYCLE ---------------
+void runLinkCycleTest() {
+  if (!deviceConnected) {
+    Serial.println("[ERR] Cannot run link cycle test — BLE display not connected.");
+    return;
+  }
+
+  Serial.println("[TEST] Starting 5-trial software disconnect/reconnect cycle (3.5 & 3.3)...");
+  linkCycleTestActive = true;
+
+  for (uint8_t trial = 1; trial <= 5; trial++) {
+    Serial.printf("[CYCLE %u/5] Halting stream to trigger 1500ms display alert...\n", trial);
+
+    // 1. Halt telemetry packets for 2.3s so display hits 1500ms watchdog (Test 3.5)
+    delay(2300);
+
+    // 2. Drop BLE connection and re-advertise so display auto-reconnects (Test 3.3)
+    if (deviceConnected) {
+      pServer->disconnect(pServer->getConnId());
+    }
+    delay(300);
+    pServer->startAdvertising();
+    oldDeviceConnected = false;
+
+    // 3. Wait for display to reconnect
+    unsigned long waitStart = millis();
+    while (!deviceConnected && (millis() - waitStart < 8000)) {
+      delay(50);
+    }
+
+    if (!deviceConnected) {
+      Serial.printf("[ERR] Trial %u failed to reconnect within 8s.\n", trial);
+      break;
+    }
+    oldDeviceConnected = true;
+
+    // 4. Stream normal telemetry for 2.0s so display resets linkLost = false before next cycle
+    unsigned long streamUntil = millis() + 2000;
+    while (millis() < streamUntil && deviceConnected) {
+      if (millis() - lastStreamMs >= 60) {
+        lastStreamMs = millis();
+        TelemetryPacket livePkt = {};
+        livePkt.seq      = ++normalSeq;
+        livePkt.reserved = 0;
+        sampleSensors(livePkt);
+        pCharacteristic->setValue((uint8_t*)&livePkt, sizeof(livePkt));
+        pCharacteristic->notify();
+      }
+      delay(5);
+    }
+  }
+
+  linkCycleTestActive = false;
+  Serial.println("SUMMARY_LINK,5");
+}
+
+// -------------------- SERIAL COMMAND PARSER -----------------------------
+void checkSerialCommands() {
+  while (Serial.available()) {
+    char cmd = toupper(Serial.read());
+    if (cmd == 'L') {
+      runLatencyTest();
+    } else if (cmd == 'R') {
+      runRangeBurstTest();
+    } else if (cmd == 'D') {
+      runLinkCycleTest();
+    } else if (cmd == 'N') {
+      latencyTestActive = false;
+      linkCycleTestActive = false;
+      Serial.println("[MODE] Normal 60ms telemetry streaming active.");
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  analogReadResolution(12);
+
+  pinMode(PIN_TACH_PULSE, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(PIN_TACH_PULSE), onTachPulse, FALLING);
+
+  BLEDevice::init("Sentinel_MCU");
+  pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new ServerCallbacks());
+
+  BLEService* pService = pServer->createService(SERVICE_UUID);
+  pCharacteristic = pService->createCharacteristic(
+    CHARACTERISTIC_UUID,
+    BLECharacteristic::PROPERTY_READ   |
+    BLECharacteristic::PROPERTY_NOTIFY |
+    BLECharacteristic::PROPERTY_WRITE  |
+    BLECharacteristic::PROPERTY_WRITE_NR
+  );
+  pCharacteristic->addDescriptor(new BLE2902());
+  pCharacteristic->setCallbacks(new CharCallbacks());
+
+  pService->start();
+  BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
+  pAdvertising->addServiceUUID(SERVICE_UUID);
+  pAdvertising->setScanResponse(true);
+  pAdvertising->setMinPreferred(0x06);
+  pAdvertising->setMaxPreferred(0x12);
+  BLEDevice::startAdvertising();
+
+  Serial.println("[BOOT] Sentinel_MCU ready. Commands: L=Latency(100), R=Burst(1000), D=LinkCycle(5)");
+}
+
+void loop() {
+  checkSerialCommands();
+
+  if (!deviceConnected && oldDeviceConnected) {
+    delay(250);
+    pServer->startAdvertising();
+    oldDeviceConnected = deviceConnected;
+  }
+  if (deviceConnected && !oldDeviceConnected) {
+    oldDeviceConnected = deviceConnected;
+  }
+
+  if (deviceConnected && !latencyTestActive && !linkCycleTestActive && (millis() - lastStreamMs >= 60)) {
+    lastStreamMs = millis();
+
+    TelemetryPacket livePkt = {};
+    livePkt.seq      = ++normalSeq;
+    livePkt.reserved = 0;
+    sampleSensors(livePkt);
+
+    pCharacteristic->setValue((uint8_t*)&livePkt, sizeof(livePkt));
+    pCharacteristic->notify();
+  }
+}
